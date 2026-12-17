@@ -34,7 +34,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 SPEED_HOST = "speed.cloudflare.com"
 SPEED_PATH = "/__down"
@@ -103,25 +103,37 @@ def sample_from_cidr(cidr, count, rng):
     return [str(ipaddress.IPv6Address(base + p)) for p in list(picks)[:count]]
 
 
-def load_ip_file(path):
-    """读取自定义 IP 文件：每行一个 IP 或 CIDR，# 开头为注释。"""
+def load_ip_file(path, per_cidr=1024, seed=0):
+    """Read a custom IP file: one IP or CIDR per line, ``#`` starts a comment.
+
+    CIDR entries are sampled (at most ``per_cidr`` addresses each) instead of
+    expanded in full, so a broad range such as ``104.16.0.0/13`` cannot
+    accidentally generate hundreds of thousands of probe targets.
+    Invalid lines raise ``ValueError`` with the offending line number.
+    """
+    if per_cidr < 1:
+        raise ValueError("per_cidr must be >= 1")
+    rng = random.Random(seed)
     ips = []
     with open(path, "r", encoding="utf-8") as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            if "/" in line:
-                ips.extend(sample_from_cidr(line, 10 ** 9, random.Random(0)))
-            else:
-                ips.append(line)
-    return ips
+            try:
+                if "/" in line:
+                    ips.extend(sample_from_cidr(line, per_cidr, rng))
+                else:
+                    ips.append(str(ipaddress.ip_address(line)))
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: invalid IP/CIDR {line!r}") from exc
+    return list(dict.fromkeys(ips))
 
 
 def build_candidate_list(args):
     """按参数拼出待测地址列表（去重并打乱顺序）。"""
     if args.ip_file:
-        ips = load_ip_file(args.ip_file)
+        ips = load_ip_file(args.ip_file, per_cidr=args.ip_file_sample, seed=args.seed)
         log(f"[+] 自定义列表 {args.ip_file}：{len(ips)} 个地址")
         return ips
     ranges = CF_IPV6_RANGES if args.ipv6 else CF_IPV4_RANGES
@@ -206,7 +218,7 @@ def http_get(sock, path, timeout):
     """
     req = (f"GET {path} HTTP/1.1\r\n"
            f"Host: {SPEED_HOST}\r\n"
-           "User-Agent: cfscan/1.0\r\n"
+           "User-Agent: cfscan/" + __version__ + "\r\n"
            "Accept: */*\r\n"
            "Connection: close\r\n\r\n")
     sock.settimeout(timeout)
@@ -402,17 +414,39 @@ def parse_args(argv=None):
                    help="给结果打 ISP 标签（如 telecom），仅用于记录")
     p.add_argument("--seed", type=int, default=0,
                    help="采样随机种子（默认 0；不同种子采到不同地址）")
+    p.add_argument("--ip-file-sample", type=int, default=1024,
+                   help="--ip-file 中每个 CIDR 最多采样的地址数（默认 1024）")
+    p.add_argument("--colo", default="",
+                   help="只保留指定机房的结果，逗号分隔，如 SIN,HKG（默认不过滤）")
+    p.add_argument("--json", action="store_true",
+                   help="以 JSON 形式把排名摘要打印到 stdout（进度仍走 stderr）")
     p.add_argument("--insecure", action="store_true",
                    help="跳过 TLS 证书校验（仅用于存在 TLS 拦截代理的网络，不建议日常使用）")
     p.add_argument("--version", action="version", version=f"cfscan {__version__}")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    for name in ("sample", "count", "top", "threads", "streams", "attempts",
+                 "ip_file_sample"):
+        if getattr(args, name) < 1:
+            p.error(f"--{name.replace('_', '-')} must be >= 1")
+    for name in ("timeout", "speed_timeout"):
+        if getattr(args, name) <= 0:
+            p.error(f"--{name.replace('_', '-')} must be > 0")
+    if not 1 <= args.port <= 65535:
+        p.error("--port must be between 1 and 65535")
+    if args.min_speed < 0:
+        p.error("--min-speed must be >= 0")
+    return args
 
 
 def main(argv=None):
     args = parse_args(argv)
     t0 = time.monotonic()
 
-    ips = build_candidate_list(args)
+    try:
+        ips = build_candidate_list(args)
+    except (OSError, ValueError) as exc:
+        print(f"读取地址列表失败：{exc}", file=sys.stderr)
+        return 2
     if not ips:
         print("没有可测地址。", file=sys.stderr)
         return 1
@@ -424,8 +458,24 @@ def main(argv=None):
     candidates = stage1[: args.count]
     log(f"[+] 取延迟最低的 {len(candidates)} 个进入测速")
     records = stage2_speed(candidates, args)
+    if args.colo:
+        wanted = {c.strip().upper() for c in args.colo.split(",") if c.strip()}
+        records = [r for r in records if r["colo"].upper() in wanted]
+        log(f"[+] 机房过滤 {sorted(wanted)}：保留 {len(records)} 条")
+        if not records:
+            print("没有符合机房过滤条件的结果。", file=sys.stderr)
+            return 1
 
-    print_table(records, args.top, args.isp)
+    if args.json:
+        kept = [r for r in records if r["speed_mbps"] >= args.min_speed]
+        print(json.dumps({
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "tool": f"cfscan {__version__}",
+            "isp": args.isp or "",
+            "results": [dict(r, rank=i) for i, r in enumerate(kept[:args.top], 1)],
+        }, indent=2, ensure_ascii=False))
+    else:
+        print_table(records, args.top, args.isp)
     if args.best == "":
         args.best = None
     write_outputs(records, args)

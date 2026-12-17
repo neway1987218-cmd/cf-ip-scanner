@@ -2,6 +2,8 @@
 
 从你所在的网络出发，找出访问最快的 Cloudflare 边缘 IP。纯 Python 标准库实现（Python 3.9+），零第三方依赖，任意机器下载即用。
 
+[English README](README.en.md) · [Changelog](CHANGELOG.md)
+
 ## 它是干什么的
 
 同一个 Cloudflare 域名在全球有几百个边缘节点，不同运营商、不同地区访问同一批 IP 的速度差别很大。本工具帮你：
@@ -53,6 +55,9 @@ python3 cfscan.py --output result.csv --best best.txt --isp telecom
 | `--best` | best-ips.txt | 最优 IP 纯文本列表路径（设为空字符串则不写） |
 | `--isp` | — | 给结果打 ISP 标签（如 `telecom`），仅用于记录 |
 | `--seed` | 0 | 采样随机种子（不同种子采到不同地址） |
+| `--colo` | — | 只保留指定机房的结果，逗号分隔（如 `SIN,HKG`） |
+| `--json` | — | 以 JSON 形式把排名摘要打印到 stdout |
+| `--ip-file-sample` | 1024 | `--ip-file` 中每个 CIDR 最多采样的地址数 |
 | `--insecure` | — | 跳过 TLS 证书校验（仅用于存在 TLS 拦截代理的网络） |
 
 自定义 IP 文件示例（`my-ips.txt`）：
